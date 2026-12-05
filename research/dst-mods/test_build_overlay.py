@@ -355,7 +355,7 @@ class DiagnosticOverlayTests(unittest.TestCase):
         ''')
         fe.execute(script)
         fe.execute('require("strings"); ModManager:LoadMods()')
-        self.assertIn("[R17 4mods]", fe.eval('STRINGS.UI.MAINSCREEN.CREATE'))
+        self.assertIn("[R17.1 4mods]", fe.eval('STRINGS.UI.MAINSCREEN.CREATE'))
         self.assertEqual(fe.eval('#ModManager.mods'), 0)
 
     def test_r14_workshop_real_mods_load_cleanly_on_server_and_client(self):
@@ -1080,6 +1080,230 @@ class DiagnosticOverlayTests(unittest.TestCase):
         self.assertEqual(lua.eval('rawget(_G, "lite_season")'), "秋季 剩19天")
         self.assertEqual(lua.eval('rawget(_G, "mob_hp_text")'), "[======----] 180/300")
         self.assertTrue(lua.eval('rawget(_G, "mob_hp_enabled")'))
+
+    def test_r17_1_stack99_replica_exceeds_64_and_backpack_overflow_server_vs_client(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("build_overlay.py")),
+                    "--mode",
+                    "workshop",
+                    "--workshop",
+                    "11,15",
+                    "--out",
+                    str(root / "out"),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            script = (
+                root
+                / "out/atmosphere/contents/010090100E334000/romfs/scripts/globalvariableoverrides.lua"
+            ).read_text(encoding="utf-8")
+
+        # 1. 验证服务端：stackable_replica 突破 64 上限；inventory:GetOverflowContainer 返回 components.container（非 replica）且 Equip 触发 setoverflow
+        srv = LuaRuntime(unpack_returned_tuples=True)
+        srv.execute('''
+            rawset(_G, "unpack", rawget(_G, "unpack") or table.unpack)
+            rawset(_G, "MODS_ENABLED", false)
+            rawset(_G, "IsInFrontEnd", function() return false end)
+            rawset(_G, "TUNING", {
+                STACK_SIZE_LARGEITEM = 10,
+                STACK_SIZE_MEDITEM = 20,
+                STACK_SIZE_SMALLITEM = 40,
+                STACK_SIZE_TINYITEM = 60,
+                STACK_SIZE_PELLET = 120,
+            })
+            rawset(_G, "MAXITEMSLOTS", 15)
+            rawset(_G, "EQUIPSLOTS", { HANDS = "hands", HEAD = "head", BODY = "body", BEARD = "beard" })
+            rawset(_G, "EQUIPSLOT_IDS", { hands = 1, head = 2, body = 3, beard = 4 })
+            rawset(_G, "GetGameModeProperty", function() return false end)
+            rawset(_G, "makereadonly", function() end)
+            rawset(_G, "softresolvefilepath", function(p) return p end)
+            rawset(_G, "STRINGS", { UI = { HUD = {}, MAINSCREEN = { CREATE = "创建游戏" } } })
+            rawset(_G, "TheNet", {
+                GetIsServer = function() return true end,
+                IsDedicated = function() return true end,
+                GetIsClient = function() return false end,
+            })
+            rawset(_G, "TheWorld", { ismastersim = true })
+            rawset(_G, "TheSim", { GetGameID = function() return "DST" end, LoadPrefabs = function() end })
+            rawset(_G, "Asset", function(t, f, p) return { type = t, file = f, param = p } end)
+            rawset(_G, "Prefab", function(n, fn, a) return { name = n, assets = a or {} } end)
+            rawset(_G, "RegisterPrefabs", function() end)
+            rawset(_G, "net_entity", function() return { value = function() return nil end, set = function() end } end)
+            rawset(_G, "net_ushortint", function(guid, name, ev)
+                local val = 0
+                return {
+                    _ev = ev,
+                    value = function() return val end,
+                    set = function(_, v) val = v end,
+                }
+            end)
+            -- 模拟旧版 6-bit net_smallbyte 的 stackable_replica 类（最大仅支持 64）
+            local StackableReplica = {}
+            StackableReplica.__index = StackableReplica
+            StackableReplica._ctor = function(self, inst)
+                self.inst = inst
+                self._smallbyte = 0
+            end
+            function StackableReplica:SetStackSize(sz)
+                assert(sz <= 64, "vanilla 6-bit net_smallbyte overflow: " .. tostring(sz))
+                self._smallbyte = sz - 1
+            end
+            function StackableReplica:StackSize()
+                return self._smallbyte + 1
+            end
+            function StackableReplica:SetMaxSize(mz)
+                error("STACK_SIZE_CODES nil for " .. tostring(mz))
+            end
+            function StackableReplica:MaxSize()
+                return 40
+            end
+            function StackableReplica:OriginalMaxSize()
+                return 40
+            end
+            package.loaded["components/stackable_replica"] = StackableReplica
+            package.loaded["components/inventory"] = {}
+            package.loaded["components/inventory_replica"] = { GetNumSlots = function() return 15 end }
+            package.loaded["util/sourcemodifierlist"] = setmetatable({}, { __call = function() return {} end })
+            rawset(_G, "ModManager", { LoadMods = function() end, GetPostInitFns = function() return {} end })
+        ''')
+        srv.execute(script)
+        srv.execute('''
+            ModManager:LoadMods(false)
+
+            -- 1a. 构造 stackable_replica 实例并验证 65 / 99 不截断不崩
+            local StackableReplica = require("components/stackable_replica")
+            local rep = setmetatable({}, StackableReplica)
+            StackableReplica._ctor(rep, { GUID = 101 })
+            rep:SetMaxSize(99)
+            rep:SetStackSize(65)
+            rawset(_G, "srv_stack_65", rep:StackSize())
+            rep:SetStackSize(99)
+            rawset(_G, "srv_stack_99", rep:StackSize())
+            rawset(_G, "srv_max_99", rep:MaxSize())
+
+            -- 1b. 验证服务端 inventory:GetOverflowContainer 返回 components.container（非 replica）且 Equip 触发 setoverflow
+            local server_cont = { canbeopened = true, slots = {}, numslots = 8, is_server_component = true }
+            local replica_cont = { is_client_replica = true }
+            local backpack = {
+                prefab = "backpack",
+                components = { equippable = { equipslot = EQUIPSLOTS.BACK }, container = server_cont },
+                replica = { container = replica_cont },
+            }
+            local pushed_overflow = nil
+            local inv = {
+                ignoreoverflow = false,
+                equipslots = {},
+                inst = {
+                    PushEvent = function(_, ev, data)
+                        if ev == "setoverflow" then pushed_overflow = data.overflow end
+                    end,
+                },
+                GetEquippedItem = function(self, slot) return self.equipslots[slot] end,
+                Equip = function(self, item)
+                    self.equipslots[item.components.equippable.equipslot] = item
+                    return true
+                end,
+            }
+            for _, cb in ipairs(ModManager:GetPostInitFns("ComponentPostInit", "inventory")) do
+                cb(inv)
+            end
+            inv:Equip(backpack)
+            local ov = inv:GetOverflowContainer()
+            rawset(_G, "srv_ov_is_component", ov == server_cont)
+            rawset(_G, "srv_pushed_overflow", pushed_overflow == backpack)
+        ''')
+        self.assertEqual(srv.eval('rawget(_G, "srv_stack_65")'), 65)
+        self.assertEqual(srv.eval('rawget(_G, "srv_stack_99")'), 99)
+        self.assertEqual(srv.eval('rawget(_G, "srv_max_99")'), 99)
+        self.assertTrue(srv.eval('rawget(_G, "srv_ov_is_component")'))
+        self.assertTrue(srv.eval('rawget(_G, "srv_pushed_overflow")'))
+
+        # 2. 验证客户端：inventory_classified:GetOverflowContainer 返回 item.replica.container
+        cli = LuaRuntime(unpack_returned_tuples=True)
+        cli.execute('''
+            rawset(_G, "unpack", rawget(_G, "unpack") or table.unpack)
+            rawset(_G, "MODS_ENABLED", false)
+            rawset(_G, "IsInFrontEnd", function() return false end)
+            rawset(_G, "TUNING", {
+                STACK_SIZE_LARGEITEM = 10,
+                STACK_SIZE_MEDITEM = 20,
+                STACK_SIZE_SMALLITEM = 40,
+                STACK_SIZE_TINYITEM = 60,
+                STACK_SIZE_PELLET = 120,
+            })
+            rawset(_G, "MAXITEMSLOTS", 15)
+            rawset(_G, "EQUIPSLOTS", { HANDS = "hands", HEAD = "head", BODY = "body", BEARD = "beard" })
+            rawset(_G, "EQUIPSLOT_IDS", { hands = 1, head = 2, body = 3, beard = 4 })
+            rawset(_G, "GetGameModeProperty", function() return false end)
+            rawset(_G, "makereadonly", function() end)
+            rawset(_G, "softresolvefilepath", function(p) return p end)
+            rawset(_G, "Vector3", function(x, y, z) return { x = x, y = y, z = z } end)
+            rawset(_G, "SCALEMODE_PROPORTIONAL", 1)
+            rawset(_G, "TALKINGFONT", "talking")
+            rawset(_G, "ANCHOR_BOTTOM", 2)
+            rawset(_G, "STRINGS", { UI = { HUD = {}, MAINSCREEN = { CREATE = "创建游戏" } } })
+            rawset(_G, "TheInput", { ControllerAttached = function() return true end })
+            rawset(_G, "ThePlayer", nil)
+            rawset(_G, "Profile", { GetIntegratedBackpack = function() return true end })
+            rawset(_G, "TheNet", {
+                GetIsServer = function() return false end,
+                IsDedicated = function() return false end,
+                GetIsClient = function() return true end,
+            })
+            rawset(_G, "TheWorld", { ismastersim = false })
+            rawset(_G, "TheSim", { GetGameID = function() return "DST" end, LoadPrefabs = function() end })
+            rawset(_G, "Asset", function(t, f, p) return { type = t, file = f, param = p } end)
+            rawset(_G, "Prefab", function(n, fn, a) return { name = n, assets = a or {} } end)
+            rawset(_G, "RegisterPrefabs", function() end)
+            rawset(_G, "net_entity", function() return { value = function() return nil end } end)
+            rawset(_G, "net_ushortint", function()
+                local val = 0
+                return { value = function() return val end, set = function(_, v) val = v end }
+            end)
+            package.loaded["components/stackable_replica"] = { _ctor = function(self, inst) self.inst = inst end }
+            package.loaded["components/inventory"] = {}
+            package.loaded["components/inventory_replica"] = { GetNumSlots = function() return 15 end }
+            package.loaded["widgets/inventorybar"] = {}
+            package.loaded["widgets/invslot"] = {}
+            package.loaded["widgets/image"] = {}
+            package.loaded["widgets/widget"] = {}
+            package.loaded["widgets/equipslot"] = {}
+            package.loaded["widgets/itemtile"] = {}
+            package.loaded["widgets/text"] = {}
+            package.loaded["widgets/hudcompass"] = {}
+            package.loaded["widgets/threeslice"] = {}
+            package.loaded["widgets/templates"] = {}
+            package.loaded["util/sourcemodifierlist"] = setmetatable({}, { __call = function() return {} end })
+            rawset(_G, "ModManager", { LoadMods = function() end, GetPostInitFns = function() return {} end })
+        ''')
+        cli.execute(script)
+        cli.execute('''
+            ModManager:LoadMods(false)
+            local replica_cont = { is_client_replica = true, GetNumSlots = function() return 8 end }
+            local cli_backpack = { prefab = "backpack", components = {}, replica = { container = replica_cont } }
+            local inv_cls = {
+                GUID = 202,
+                ignoreoverflow = false,
+                _items = {},
+                GetEquippedItem = function(inst, slot)
+                    if slot == EQUIPSLOTS.BACK then return cli_backpack end
+                    return nil
+                end,
+            }
+            for _, cb in ipairs(ModManager:GetPostInitFns("PrefabPostInit", "inventory_classified")) do
+                cb(inv_cls)
+            end
+            rawset(_G, "cli_ov_is_replica", inv_cls:GetOverflowContainer() == replica_cont)
+            rawset(_G, "cli_slots_len", #inv_cls._items)
+        ''')
+        self.assertTrue(cli.eval('rawget(_G, "cli_ov_is_replica")'))
+        self.assertEqual(cli.eval('rawget(_G, "cli_slots_len")'), 45)
 
 
 if __name__ == "__main__":

@@ -36,7 +36,7 @@
 | [`cfw/`](cfw/README.md) | HATS 整合包的中文化与美化：简体 Nyx、四启动项、开机壁纸、大气层启动图、写卡脚本 | 稳定使用中 |
 | [`apps/switch-link/`](apps/switch-link/README.md) | **Switch Link**：主机端 NRO（Sphaira 改版）+ Mac 网页端。自动发现主机、HTTP 流式安装 NSP/XCI 到 SD、FTP 管文件、装完回执 | 0.2.3，NSP 与中文文件名写卡验证通过 |
 | [`apps/papa-walkman/`](apps/papa-walkman/README.md) | **爬爬的随身听**：磁带机风格的音乐播放器，MP3/FLAC/WAV/OGG，三主题界面、连续歌词滚动、HTTP 流播与断点恢复 | 0.5.1，稳定使用中 |
-| [`research/dst-mods/`](research/dst-mods/README.md) | **《饥荒联机版》Switch 多 Mod 移植**：单脚本 LayeredFS 注入、10 Mod 整合包（R17）、直进离线模式、Lua 5.1 单测与 FTP 推送 | **已打通（R17）**，实机运行 |
+| [`research/dst-mods/`](research/dst-mods/README.md) | **《饥荒联机版》Switch 多 Mod 移植**：单脚本 LayeredFS 注入、10 Mod 整合包（R17.1）、直进离线模式、Lua 5.1 单测与 FTP 推送 | **已打通（R17.1）**，实机运行 |
 | [`tools/`](tools/dbi/README.md) | 实用工具与部署脚本：DBI 921/912 与中文补丁、`overlays-cn/` 中文特斯拉插件一键部署、`switch-frame-tap/` 部署脚本 | 常用 / 备用 |
 | [`archive/game-library/`](archive/README.md) | 第一代局域网游戏库（DBI 边下边装），已被 Switch Link 取代 | 冻结 |
 | [`docs/`](docs/README.md) | 机器参数、设备接入、开发环境、历史设计文档 | 持续更新 |
@@ -79,13 +79,13 @@
 
 局限要写在前面：**不能后台播放**（退出即停）、**没有蓝牙耳机**（Switch 本体限制）、启动会接管 title（`title takeover`）。
 
-### 3. 《饥荒联机版》Switch Mod：从崩溃排查到 R17 十合一整合包
+### 3. 《饥荒联机版》Switch Mod：从崩溃排查到 R17.1 十合一整合包
 
-早期全局开启 `MODS_ENABLED` 会稳定在渲染线程触发 `0x4A8 (2168-0002)` 原生崩溃。最终通过**只覆盖 `scripts/globalvariableoverrides.lua` 并保持 `MODS_ENABLED=false`**、内联受控加载器以及逐项规避 Switch `nn::fs` 沙箱限制（禁止 `io.open`、禁止裸路径 `kleifileexists`/缺失 `require`、`save:/` 64 字节文件名限制、Atmosphere `romfs_metadata.bin` 缓存自动清理）完全打通。
+早期全局开启 `MODS_ENABLED` 会稳定在渲染线程触发 `0x4A8 (2168-0002)` 原生崩溃。最终通过**只覆盖 `scripts/globalvariableoverrides.lua` 并保持 `MODS_ENABLED=false`**、内联受控加载器以及逐项规避 Switch 底层限制（禁止 `io.open`、禁止裸路径 `kleifileexists`/缺失 `require`、`save:/` 64 字节文件名限制、Atmosphere `romfs_metadata.bin` 缓存自动清理、用 16-bit `net_ushortint` 突破原版 6-bit `net_smallbyte` 64 堆叠上限）完全打通。
 
-当前 **R17** 已打包并实机验证 10 个实用 Mod：
+当前 **R17.1** 已打包并实机验证 10 个实用 Mod：
 
-- 玩法与便利：**45 格物品栏 + 5 格装备栏**（掌机 `0.90` 居中缩放）、**Quick Work**（快速采集/建造/砍树/挖矿，兼容旧存档）、**99 堆叠**、**虫洞彩色标记**、**烹饪锅预览**、**猎狗/BOSS 倒计时**、**小地图 HUD**。
+- 玩法与便利：**45 格物品栏 + 5 格装备栏**（掌机 `0.90` 居中缩放，修复背包服务端/客户端容器分离与 `BACK` 槽展开）、**Quick Work**（快速采集/建造/砍树/挖矿，兼容旧存档）、**99 堆叠**（对称扩展 `stackable_replica` 网络同步，突破 64 上限）、**虫洞彩色标记**、**烹饪锅预览**、**猎狗/BOSS 倒计时**、**小地图 HUD**。
 - 信息与 HUD：**Show Me 中文适配版**（手柄悬浮不跳动、去除“未知/-没有绑定-”冗余行）、自研纯 Lua **精简综合状态（LiteStatus）**（徽章常驻数字 + 体温 + 季节剩余天数）与 **精简生物血条（LiteHP）**。
 - 启动体验：内置**直进离线模式** Hook，跳过任天堂在线认证 `2123-0011` / `2124-0041` 报错弹窗。
 

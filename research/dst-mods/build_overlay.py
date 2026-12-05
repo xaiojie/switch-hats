@@ -1900,6 +1900,92 @@ def patch_workshop_modmain(key, src):
             1,
         )
         return norm
+    if key == "11":
+        norm = src.replace("\r\n", "\n")
+        # Switch DST 原版 stackable_replica 仅用 6-bit net_smallbyte（上限 64），
+        # 堆叠超 64 时服务端已把捡起物品合并销毁，但网络同步卡死在 64 导致物品“消失”。
+        # 用 net_ushortint（0..65535）在服务端与客户端对称扩展堆叠数与上限同步。
+        stack_replica_patch = (
+            '\nAddClassPostConstruct("components/stackable_replica", function(self, inst)\n'
+            '    local ent = inst or self.inst\n'
+            '    local net_ushortint = rawget(GLOBAL, "net_ushortint")\n'
+            '    if ent == nil or net_ushortint == nil then\n'
+            '        return\n'
+            '    end\n'
+            '    self._dst_stacksize = net_ushortint(ent.GUID, "stackable._dst_stacksize", "stacksizedirty")\n'
+            '    self._dst_maxsize = net_ushortint(ent.GUID, "stackable._dst_maxsize")\n'
+            '\n'
+            '    local _orig_SetStackSize = self.SetStackSize\n'
+            '    function self:SetStackSize(stacksize)\n'
+            '        local sz = tonumber(stacksize) or 1\n'
+            '        if sz < 1 then sz = 1 end\n'
+            '        if sz > 65535 then sz = 65535 end\n'
+            '        sz = math.floor(sz)\n'
+            '        self._dst_stacksize:set(sz)\n'
+            '        if _orig_SetStackSize ~= nil then\n'
+            '            pcall(_orig_SetStackSize, self, sz > 64 and 64 or sz)\n'
+            '        end\n'
+            '    end\n'
+            '\n'
+            '    local _orig_StackSize = self.StackSize\n'
+            '    function self:StackSize()\n'
+            '        if self.GetPreviewStackSize ~= nil then\n'
+            '            local pv = self:GetPreviewStackSize()\n'
+            '            if pv ~= nil then return pv end\n'
+            '        elseif type(self._previewstacksize) == "number" then\n'
+            '            return self._previewstacksize\n'
+            '        elseif type(self._previewstacksize) == "table" and ent.stackable_preview_context ~= nil then\n'
+            '            local pv = self._previewstacksize[ent.stackable_preview_context]\n'
+            '            if pv ~= nil then return pv end\n'
+            '        end\n'
+            '        local v = self._dst_stacksize:value()\n'
+            '        if v ~= nil and v > 0 then\n'
+            '            return v\n'
+            '        end\n'
+            '        return _orig_StackSize ~= nil and _orig_StackSize(self) or 1\n'
+            '    end\n'
+            '\n'
+            '    local _orig_SetMaxSize = self.SetMaxSize\n'
+            '    function self:SetMaxSize(maxsize)\n'
+            '        local mz = tonumber(maxsize) or 1\n'
+            '        if mz == math.huge or mz > 65535 then\n'
+            '            mz = 65535\n'
+            '        elseif mz < 1 then\n'
+            '            mz = 1\n'
+            '        else\n'
+            '            mz = math.floor(mz)\n'
+            '        end\n'
+            '        self._dst_maxsize:set(mz)\n'
+            '        if _orig_SetMaxSize ~= nil then\n'
+            '            pcall(_orig_SetMaxSize, self, maxsize)\n'
+            '        end\n'
+            '    end\n'
+            '\n'
+            '    local _orig_MaxSize = self.MaxSize\n'
+            '    function self:MaxSize()\n'
+            '        if self._ignoremaxsize ~= nil and self._ignoremaxsize:value() then\n'
+            '            return math.huge\n'
+            '        end\n'
+            '        local mv = self._dst_maxsize:value()\n'
+            '        if mv ~= nil and mv > 0 then\n'
+            '            return mv\n'
+            '        end\n'
+            '        return _orig_MaxSize ~= nil and _orig_MaxSize(self) or 99\n'
+            '    end\n'
+            '\n'
+            '    if self.OriginalMaxSize ~= nil then\n'
+            '        local _orig_OriginalMaxSize = self.OriginalMaxSize\n'
+            '        function self:OriginalMaxSize()\n'
+            '            local mv = self._dst_maxsize:value()\n'
+            '            if mv ~= nil and mv > 0 then\n'
+            '                return mv\n'
+            '            end\n'
+            '            return _orig_OriginalMaxSize(self)\n'
+            '        end\n'
+            '    end\n'
+            'end)\n'
+        )
+        return norm + stack_replica_patch
     if key == "10":
         norm = src.replace("\r\n", "\n")
         # 1. Dedicated Server 不加载客户端 UI widgets/inventorybar，且用 rawget 避免 strict.lua 报错
@@ -2096,11 +2182,54 @@ def patch_workshop_modmain(key, src):
             '    end',
             1,
         ).replace(
+            '                if self.equipslots[eslot] ~= item then\n'
+            '                    if eslot == GLOBAL.EQUIPSLOTS.BACK and item.components.container ~= nil then',
+            '                if self.equipslots[eslot] == item then\n'
+            '                    if eslot == GLOBAL.EQUIPSLOTS.BACK and item.components.container ~= nil then',
+            1,
+        ).replace(
+            '            local item = self:GetEquippedItem(GLOBAL.EQUIPSLOTS.BACK)\n'
             '            return (item ~= nil and item.components.container ~= nil and item.components.container.canbeopened)\n'
             '                and item.components.container\n'
             '                or nil',
-            '            local cont = item ~= nil and (item.replica ~= nil and item.replica.container or (item.components ~= nil and item.components.container)) or nil\n'
-            '            return (cont ~= nil and (cont.canbeopened == nil or cont.canbeopened)) and cont or nil',
+            '            local item = self:GetEquippedItem(GLOBAL.EQUIPSLOTS.BACK) or self:GetEquippedItem(GLOBAL.EQUIPSLOTS.BODY)\n'
+            '            return (item ~= nil and item.components ~= nil and item.components.container ~= nil and item.components.container.canbeopened)\n'
+            '                and item.components.container\n'
+            '                or nil',
+            1,
+        ).replace(
+            '            local item = inst.GetEquippedItem(inst, GLOBAL.EQUIPSLOTS.BACK)\n'
+            '            return (item ~= nil and item.components.container ~= nil and item.components.container.canbeopened)\n'
+            '                and item.components.container\n'
+            '                or nil',
+            '            local item = inst.GetEquippedItem(inst, GLOBAL.EQUIPSLOTS.BACK) or inst.GetEquippedItem(inst, GLOBAL.EQUIPSLOTS.BODY)\n'
+            '            return (item ~= nil and item.replica ~= nil and item.replica.container ~= nil)\n'
+            '                and item.replica.container\n'
+            '                or nil',
+            1,
+        ).replace(
+            '    function backpackpostinit(inst)\n'
+            '        if IsServer then\n'
+            '            inst.components.equippable.equipslot = GLOBAL.EQUIPSLOTS.BACK or GLOBAL.EQUIPSLOTS.BODY\n'
+            '        end\n'
+            '    end',
+            '    function backpackpostinit(inst)\n'
+            '        if IsServer and inst.components ~= nil and inst.components.equippable ~= nil then\n'
+            '            inst.components.equippable.equipslot = GLOBAL.EQUIPSLOTS.BACK or GLOBAL.EQUIPSLOTS.BODY\n'
+            '        end\n'
+            '    end',
+            1,
+        ).replace(
+            '    function amuletpostinit(inst)\n'
+            '        if IsServer then\n'
+            '            inst.components.equippable.equipslot = GLOBAL.EQUIPSLOTS.NECK or GLOBAL.EQUIPSLOTS.BODY\n'
+            '        end\n'
+            '    end',
+            '    function amuletpostinit(inst)\n'
+            '        if IsServer and inst.components ~= nil and inst.components.equippable ~= nil then\n'
+            '            inst.components.equippable.equipslot = GLOBAL.EQUIPSLOTS.NECK or GLOBAL.EQUIPSLOTS.BODY\n'
+            '        end\n'
+            '    end',
             1,
         )
 
@@ -2354,7 +2483,7 @@ def build_workshop_overrides(workshop_dir, selected_keys, romfs_root=None):
     vmod_parts = [f"[{lua_literal(k)}] = {lua_long_string(v)}" for k, v in sorted(virtual_modules.items())]
     vmod_table = "{\n" + ",\n".join(vmod_parts) + "\n}" if vmod_parts else "{}"
     mods_table = "{\n" + ",\n".join(mod_entries) + "\n}"
-    badge = f"R17 {len(short_names)}mods"
+    badge = f"R17.1 {len(short_names)}mods"
 
     return (
         WORKSHOP_LOADER
