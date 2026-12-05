@@ -48,12 +48,35 @@ def upload_tree(ftp, local_root: Path, remote_root: str):
     verify_tree(ftp, local_root, remote_root)
 
 
+def list_entries(ftp, path):
+    """列目录：优先 MLSD，服务端不支持（如 ftpsrv）时回退标准 LIST 解析。"""
+    try:
+        return list(ftp.mlsd(path))
+    except ftplib.error_perm as exc:
+        msg = str(exc)
+        if not (msg.startswith("500") or msg.startswith("502")):
+            raise
+    lines = []
+    ftp.retrlines("LIST " + path, lines.append)
+    entries = []
+    for line in lines:
+        parts = line.split(None, 8)
+        if len(parts) < 9:
+            continue
+        perms, name = parts[0], parts[8]
+        if name in (".", ".."):
+            continue
+        ftype = "dir" if perms.startswith("d") else "file"
+        entries.append((name, {"type": ftype}))
+    return entries
+
+
 def verify_tree(ftp, local_root: Path, remote_root: str):
     """Reject stale overrides and damaged transfers without deleting unknown files."""
     remote_files = set()
 
     def walk(path, prefix=""):
-        for name, facts in ftp.mlsd(path):
+        for name, facts in list_entries(ftp, path):
             if name in (".", ".."):
                 continue
             rel = prefix + name
@@ -83,7 +106,7 @@ def verify_tree(ftp, local_root: Path, remote_root: str):
 
 def remove_tree(ftp, path):
     try:
-        entries = list(ftp.mlsd(path))
+        entries = list_entries(ftp, path)
     except ftplib.error_perm as exc:
         if "no such file" in str(exc).lower() or "not found" in str(exc).lower():
             print("不存在：%s" % path)
@@ -130,6 +153,12 @@ def main():
         if not base.is_dir():
             sys.exit("找不到 %s，先跑 build_overlay.py" % base)
         upload_tree(ftp, base, "/atmosphere/contents/" + TITLE + "/romfs")
+        meta = "/atmosphere/contents/" + TITLE + "/romfs_metadata.bin"
+        try:
+            ftp.delete(meta)
+            print("  ✗ 已清理旧缓存 %s" % meta)
+        except ftplib.error_perm:
+            pass
 
     ftp.quit()
     print("完成")

@@ -1,6 +1,12 @@
 # 实验中间产物
 /work/
 
+# 构建脚本自动生成的 LayeredFS 覆盖层输出（内含从 workshop-mods 拷贝的贴图资源）
+/overlay/
+
 # 从 Steam 创意工坊下载的第三方 mod（体积大、非本仓库代码）
 /workshop-mods/
 /workshop-mods.zip
+
+# 第三方 NRO 工具（非本仓库源码）
+/tools/

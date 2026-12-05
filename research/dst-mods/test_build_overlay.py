@@ -30,6 +30,7 @@ class DiagnosticOverlayTests(unittest.TestCase):
                 calls = 0
                 async_reads = 0
                 settings_loaded = false
+                IsInFrontEnd = function() return true end
                 TheSim = {}
                 package.assetpath = {{path = ""}}
                 ModManager = {LoadMods = function() calls = calls + 1 end}
@@ -197,6 +198,888 @@ class DiagnosticOverlayTests(unittest.TestCase):
         self.assertIn("120s", lua.globals().popup.title.value)
         self.assertIn("load_mods:error", lua.globals().popup.text.value)
         self.assertIn("missing server API", lua.globals().popup.text.value)
+
+    def test_r13_worldgen_vm_exits_cleanly_under_strict_globals(self):
+        lua = LuaRuntime()
+        lua.execute('''
+            -- Simulate DST strict.lua: any undeclared global read or write throws!
+            setmetatable(_G, {
+                __index = function(_, k) error("variable '" .. tostring(k) .. "' is not declared", 2) end,
+                __newindex = function(_, k, v) error("assign to undeclared variable '" .. tostring(k) .. "'", 2) end,
+            })
+        ''')
+        # WorldGen VM has NO TheNet, NO ModManager, NO STRINGS, NO IsInFrontEnd
+        lua.execute(self.generate("lua-loader"))
+        self.assertFalse(lua.eval('rawget(_G, "MODS_ENABLED")'))
+
+    def test_r13_server_vm_under_strict_and_no_arg_keeps_modmanager_clean_and_grants_gold(self):
+        # Lua 5.4 has no implicit `arg` table + strict.lua metatable!
+        lua = LuaWithoutLegacyArg()
+        lua.execute('''
+            rawset(_G, "unpack", table.unpack)
+            rawset(_G, "MODS_ENABLED", false)
+            rawset(_G, "TheNet", { IsDedicated = function() return true end })
+            rawset(_G, "TheWorld", { ismastersim = true })
+            rawset(_G, "gold_count", 0)
+            rawset(_G, "said", nil)
+            rawset(_G, "SpawnPrefab", function(name)
+                assert(name == "goldnugget")
+                return { prefab = name }
+            end)
+            rawset(_G, "ModManager", {
+                mods = {},
+                enabledmods = {},
+                LoadMods = function(self)
+                    assert(not rawget(_G, "MODS_ENABLED"), "MODS_ENABLED must stay false")
+                end,
+                GetPostInitFns = function(self, ftype, id)
+                    -- Original returns empty because enabledmods is intentionally untouched!
+                    assert(#self.mods == 0 and #self.enabledmods == 0)
+                    return {}
+                end,
+            })
+            rawset(_G, "require", function(name) return true end)
+            setmetatable(_G, {
+                __index = function(_, k) error("variable '" .. tostring(k) .. "' is not declared", 2) end,
+                __newindex = function(_, k, v) error("assign to undeclared variable '" .. tostring(k) .. "'", 2) end,
+            })
+        ''')
+        lua.execute(self.generate("lua-loader"))
+        self.assertFalse(lua.eval('rawget(_G, "MODS_ENABLED")'))
+        lua.execute('''
+            ModManager:LoadMods()
+            local inst = {
+                prefab = "wilson",
+                IsValid = function() return true end,
+                HasTag = function(self, tag) return tag == "player" end,
+                DoTaskInTime = function(self, delay, fn) fn() end,
+                components = {
+                    inventory = {
+                        GiveItem = function(self, item)
+                            assert(item.prefab == "goldnugget")
+                            rawset(_G, "gold_count", rawget(_G, "gold_count") + 1)
+                        end
+                    },
+                    talker = {
+                        Say = function(self, msg) rawset(_G, "said", msg) end
+                    }
+                }
+            }
+            for _, cb in ipairs(ModManager:GetPostInitFns("PlayerPostInit")) do
+                cb(inst)
+            end
+            for _, cb in ipairs(ModManager:GetPostInitFns("PrefabPostInitAny")) do
+                cb(inst)
+            end
+        ''')
+        self.assertFalse(lua.eval('rawget(_G, "MODS_ENABLED")'))
+        self.assertEqual(lua.eval('#ModManager.mods'), 0)
+        self.assertEqual(lua.eval('#ModManager.enabledmods'), 0)
+        self.assertEqual(lua.eval('rawget(_G, "gold_count")'), 1)
+        self.assertIn("R13 OK", lua.eval('rawget(_G, "said")'))
+
+    def test_r13_frontend_vm_under_strict_stamps_menu_after_strings_load(self):
+        lua = LuaRuntime()
+        lua.execute('''
+            rawset(_G, "MODS_ENABLED", false)
+            rawset(_G, "IsInFrontEnd", function() return true end)
+            rawset(_G, "TheNet", { IsDedicated = function() return false end })
+            rawset(_G, "ModManager", {
+                mods = {},
+                enabledmods = {},
+                LoadMods = function() end,
+                GetPostInitFns = function() return {} end,
+            })
+            rawset(_G, "require", function(name)
+                if name == "strings" then
+                    rawset(_G, "STRINGS", { UI = { MAINSCREEN = { CREATE = "创建游戏" } } })
+                end
+                return true
+            end)
+            setmetatable(_G, {
+                __index = function(_, k) error("variable '" .. tostring(k) .. "' is not declared", 2) end,
+                __newindex = function(_, k, v) error("assign to undeclared variable '" .. tostring(k) .. "'", 2) end,
+            })
+        ''')
+        lua.execute(self.generate("lua-loader"))
+        lua.execute('require("strings"); ModManager:LoadMods()')
+        create_label = lua.eval('STRINGS.UI.MAINSCREEN.CREATE')
+        self.assertIn("创建游戏", create_label)
+        self.assertIn("[R13 ok", create_label)
+        self.assertEqual(lua.eval('#ModManager.mods'), 0)
+        self.assertFalse(lua.eval('rawget(_G, "MODS_ENABLED")'))
+
+    def generate_workshop(self, keys="11,13,08,01"):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = subprocess.run([
+                sys.executable, str(Path(__file__).with_name("build_overlay.py")),
+                "--out", str(root / "out"),
+                "--mode", "workshop",
+                "--workshop", keys,
+            ], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            overlay = root / "out/atmosphere/contents/010090100E334000/romfs/scripts/globalvariableoverrides.lua"
+            return overlay.read_text(encoding="utf-8")
+
+    def test_r14_workshop_worldgen_and_frontend_are_strict_safe(self):
+        script = self.generate_workshop("11,13,08,01")
+
+        # 1) WorldGen VM: no TheNet, strict globals
+        wg = LuaRuntime()
+        wg.execute('''
+            setmetatable(_G, {
+                __index = function(_, k) error("variable '" .. tostring(k) .. "' is not declared", 2) end,
+                __newindex = function(_, k, v) error("assign to undeclared variable '" .. tostring(k) .. "'", 2) end,
+            })
+        ''')
+        wg.execute(script)
+        self.assertFalse(wg.eval('rawget(_G, "MODS_ENABLED")'))
+
+        # 2) Frontend VM: stamps [R14 4mods], does NOT run in-game mods
+        fe = LuaRuntime()
+        fe.execute('''
+            rawset(_G, "IsInFrontEnd", function() return true end)
+            rawset(_G, "TheNet", { IsDedicated = function() return false end })
+            rawset(_G, "ModManager", { mods = {}, enabledmods = {}, LoadMods = function() end, GetPostInitFns = function() return {} end })
+            rawset(_G, "require", function(name)
+                if name == "strings" then
+                    rawset(_G, "STRINGS", { UI = { MAINSCREEN = { CREATE = "创建游戏" } } })
+                end
+                return true
+            end)
+            setmetatable(_G, {
+                __index = function(_, k) error("variable '" .. tostring(k) .. "' is not declared", 2) end,
+                __newindex = function(_, k, v) error("assign to undeclared variable '" .. tostring(k) .. "'", 2) end,
+            })
+        ''')
+        fe.execute(script)
+        fe.execute('require("strings"); ModManager:LoadMods()')
+        self.assertIn("[R17 4mods]", fe.eval('STRINGS.UI.MAINSCREEN.CREATE'))
+        self.assertEqual(fe.eval('#ModManager.mods'), 0)
+
+    def test_r14_workshop_real_mods_load_cleanly_on_server_and_client(self):
+        script = self.generate_workshop("11,13,08,01")
+
+        for is_dedicated, expected_summary in (
+            (True, "R17 OK(3): Stack99,Tips,ShowMe"),
+            (False, "R17 OK(4): Stack99,Minimap,Tips,ShowMe"),
+        ):
+            with self.subTest(is_dedicated=is_dedicated):
+                lua = LuaWithoutLegacyArg() if is_dedicated else LuaRuntime()
+                lua.execute('''
+                    rawset(_G, "unpack", rawget(_G, "unpack") or table.unpack)
+                    rawset(_G, "IsInFrontEnd", function() return false end)
+                    rawset(_G, "GetTime", function() return 10 end)
+                    rawset(_G, "AllPlayers", {})
+                    rawset(_G, "TheWorld", { ismastersim = true })
+                    rawset(_G, "TheSim", { GetScreenSize = function() return 1280, 720 end, GetPersistentString = function() end })
+                    rawset(_G, "STRINGS", { NAMES = {}, ACTIONS = {}, UI = { MAINSCREEN = { CREATE = "创建游戏" } } })
+                    rawset(_G, "TUNING", {
+                        STACK_SIZE_LARGEITEM = 10, STACK_SIZE_MEDITEM = 20,
+                        STACK_SIZE_SMALLITEM = 40, STACK_SIZE_TINYITEM = 60, STACK_SIZE_PELLET = 120,
+                        TOTAL_DAY_TIME = 480,
+                    })
+                    rawset(_G, "MOD_RPC", {})
+                    rawset(_G, "KnownModIndex", {
+                        savedata = { known_mods = {} },
+                        IsModForceEnabled = function() return false end,
+                    })
+                    rawset(_G, "AddModRPCHandler", function(ns, name, fn)
+                        local m = rawget(_G, "MOD_RPC")
+                        m[ns] = m[ns] or {}
+                        m[ns][name] = { namespace = ns, id = name, fn = fn }
+                    end)
+                    rawset(_G, "SendModRPCToServer", function() end)
+                    rawset(_G, "AddUserCommand", function() end)
+                    rawset(_G, "COMMAND_PERMISSION", { USER = 0 })
+                    rawset(_G, "Class", function(base, ctor)
+                        if type(base) == "function" then ctor = base; base = nil end
+                        return { _ctor = ctor or function() end, _base = base }
+                    end)
+                    rawset(_G, "net_string", function() return { value = function() return "{}" end, set = function() end, set_local = function() end } end)
+                    rawset(_G, "json", { encode = function() return "{}" end, decode = function() return { autolist = {}, manuallist = {} } end })
+                    rawset(_G, "NUMBERFONT", "font")
+                    rawset(_G, "ANCHOR_MIDDLE", 0)
+                    rawset(_G, "BLENDMODE", { Premultiplied = 1, Additive = 2 })
+                    rawset(_G, "CONTROL_MAP", 1)
+                    rawset(_G, "CONTROL_CANCEL", 2)
+                    rawset(_G, "CONTROL_MAP_ZOOM_IN", 3)
+                    rawset(_G, "CONTROL_MAP_ZOOM_OUT", 4)
+                    rawset(_G, "ModManager", {
+                        mods = {},
+                        enabledmods = {},
+                        LoadMods = function(self)
+                            assert(not rawget(_G, "MODS_ENABLED"))
+                        end,
+                        GetPostInitFns = function(self)
+                            assert(#self.mods == 0 and #self.enabledmods == 0)
+                            return {}
+                        end,
+                    })
+                    local stubs = {
+                        ["widgets/controls"] = { _ctor = function() end },
+                        ["widgets/hoverer"] = { _ctor = function() end },
+                        ["widgets/widget"] = { _ctor = function() end },
+                        ["widgets/image"] = { _ctor = function() end },
+                        ["widgets/imagebutton"] = { _ctor = function() end },
+                        ["widgets/uianim"] = { _ctor = function() end },
+                        ["widgets/text"] = { _ctor = function() end },
+                        ["widgets/targetindicator"] = {},
+                        ["widgets/mapwidget"] = { OnZoomIn = function() end, OnZoomOut = function() end },
+                        ["screens/mapscreen"] = { OnControl = function() end },
+                        ["prefabs/player_common"] = function(...) return { prefab = "wilson" } end,
+                        ["easing"] = {},
+                    }
+                    rawset(_G, "require", function(name)
+                        if name == "widgets/inventorybar" and rawget(_G, "TheNet"):IsDedicated() then
+                            error("dedicated server must not require widgets/inventorybar")
+                        end
+                        if stubs[name] ~= nil then return stubs[name] end
+                        return {}
+                    end)
+                    rawset(_G, "said", nil)
+                ''')
+                lua.execute(f'''
+                    rawset(_G, "TheNet", {{
+                        IsDedicated = function() return {"true" if is_dedicated else "false"} end,
+                        GetIsServer = function() return {"true" if is_dedicated else "false"} end,
+                        GetIsClient = function() return {"false" if is_dedicated else "true"} end,
+                        GetDefaultPvpSetting = function() return false end,
+                        GetServerGameMode = function() return "survival" end,
+                    }})
+                    local __declared = {{ ThePlayer = true }}
+                    rawset(_G, "global", function(name) __declared[name] = true end)
+                    setmetatable(_G, {{
+                        __index = function(_, k)
+                            if __declared[k] then return nil end
+                            error("variable '" .. tostring(k) .. "' is not declared", 2)
+                        end,
+                        __newindex = function(t, k, v)
+                            if __declared[k] then rawset(t, k, v); return end
+                            error("assign to undeclared variable '" .. tostring(k) .. "'", 2)
+                        end,
+                    }})
+                ''')
+                lua.execute(script)
+                lua.execute('ModManager:LoadMods()')
+                # Verify 99 stack size applied
+                self.assertEqual(lua.eval('TUNING.STACK_SIZE_SMALLITEM'), 99)
+                self.assertEqual(lua.eval('TUNING.STACK_SIZE_LARGEITEM'), 99)
+                # Verify RPCs registered cleanly on both server & client
+                self.assertIsNotNone(lua.eval('MOD_RPC.Tips.Time'))
+                self.assertIsNotNone(lua.eval('MOD_RPC.ShowMe.AOS'))
+                self.assertIsNotNone(lua.eval('MOD_RPC.ShowMeSHint.Hint'))
+                # Verify virtual require loads embedded scripts
+                self.assertIsNotNone(lua.eval('require("components/tips")'))
+                if not is_dedicated:
+                    self.assertIsNotNone(lua.eval('require("widgets/minimapwidget")'))
+                    self.assertIsNotNone(lua.eval('require("widgets/tipsbadge")'))
+                # Verify world postinit runs ShowMe's showme_chs.lua without error
+                lua.execute('''
+                    local world_inst = { DoPeriodicTask = function() end, WatchWorldState = function() end }
+                    for _, cb in ipairs(ModManager:GetPostInitFns("PrefabPostInit", "world")) do
+                        cb(world_inst)
+                    end
+                    local player = {
+                        IsValid = function() return true end,
+                        DoTaskInTime = function(self, d, fn) fn() end,
+                        AddComponent = function(self, c) require("components/" .. c) end,
+                        components = { talker = { Say = function(self, m) rawset(_G, "said", m) end } },
+                    }
+                    for _, cb in ipairs(ModManager:GetPostInitFns("PlayerPostInit")) do
+                        cb(player)
+                    end
+                ''')
+                self.assertEqual(lua.eval('rawget(_G, "said")'), expected_summary)
+                self.assertEqual(lua.eval('#ModManager.mods'), 0)
+                self.assertEqual(lua.eval('#ModManager.enabledmods'), 0)
+                self.assertFalse(lua.eval('rawget(_G, "MODS_ENABLED")'))
+
+    def test_r15_tier2_asset_mods_copy_assets_and_load_without_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = subprocess.run([
+                sys.executable, str(Path(__file__).with_name("build_overlay.py")),
+                "--out", str(root / "out"),
+                "--mode", "workshop",
+                "--workshop", "11,13,08,01,02,05,07,10",
+            ], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            romfs = root / "out/atmosphere/contents/010090100E334000/romfs"
+            self.assertFalse((romfs / "mods").exists())
+            self.assertTrue((romfs / "images/status_bgs.xml").is_file())
+            self.assertTrue((romfs / "images/mark_1.xml").is_file())
+            self.assertTrue((romfs / "images/food_tags.xml").is_file())
+            self.assertTrue((romfs / "images/back.xml").is_file())
+            self.assertTrue((romfs / "anim/moon_waning_phases.zip").is_file())
+            script = (romfs / "scripts/globalvariableoverrides.lua").read_text(encoding="utf-8")
+            self.assertNotIn("_knownfoods_data", script)
+            self.assertIn('self._name = "craftpot_kf"', script)
+
+        for is_dedicated, expected_summary in (
+            (True, "R17 OK(5): Stack99,Tips,ShowMe,Wormhole,5Slots"),
+            (False, "R17 OK(8): Stack99,Minimap,Tips,ShowMe,Status,Wormhole,CraftPot,5Slots"),
+        ):
+            with self.subTest(is_dedicated=is_dedicated):
+                lua = LuaWithoutLegacyArg() if is_dedicated else LuaRuntime()
+                lua.execute('''
+                    rawset(_G, "unpack", rawget(_G, "unpack") or table.unpack)
+                    rawset(_G, "IsInFrontEnd", function() return false end)
+                    rawset(_G, "GetTime", function() return 10 end)
+                    rawset(_G, "AllPlayers", {})
+                    rawset(_G, "TheWorld", { ismastersim = true })
+                    rawset(_G, "TheInput", {})
+                    rawset(_G, "kleifileexists", function() return false end)
+                    rawset(_G, "loaded_prefabs", {})
+                    rawset(_G, "registered_assets", 0)
+                    rawset(_G, "TheSim", {
+                        GetGameID = function() return "DST" end,
+                        GetScreenSize = function() return 1280, 720 end,
+                        GetPersistentString = function() end,
+                        LoadPrefabs = function(self, names)
+                            for _, n in ipairs(names) do table.insert(rawget(_G, "loaded_prefabs"), n) end
+                        end,
+                    })
+                    rawset(_G, "Asset", function(t, f, p) return { type = t, file = f, param = p } end)
+                    rawset(_G, "Prefab", function(name, fn, assets) return { name = name, assets = assets or {} } end)
+                    rawset(_G, "RegisterPrefabs", function(p)
+                        rawset(_G, "registered_assets", rawget(_G, "registered_assets") + #(p.assets or {}))
+                    end)
+                    rawset(_G, "resolvefilepath", function(p) return p end)
+                    rawset(_G, "STRINGS", { NAMES = {}, ACTIONS = {}, UI = { MAINSCREEN = { CREATE = "创建游戏" } } })
+                    rawset(_G, "TUNING", {
+                        STACK_SIZE_LARGEITEM = 10, STACK_SIZE_MEDITEM = 20,
+                        STACK_SIZE_SMALLITEM = 40, STACK_SIZE_TINYITEM = 60, STACK_SIZE_PELLET = 120,
+                        TOTAL_DAY_TIME = 480,
+                    })
+                    rawset(_G, "EQUIPSLOTS", { HANDS = "hands", HEAD = "head", BODY = "body", BEARD = "beard" })
+                    rawset(_G, "EQUIPSLOT_IDS", { hands = 1, head = 2, body = 3, beard = 4 })
+                    rawset(_G, "MOD_RPC", {})
+                    rawset(_G, "KnownModIndex", {
+                        savedata = {},
+                        IsModForceEnabled = function() return false end,
+                        IsModEnabled = function() error("modindex.lua:253: bad argument #1 to pairs (table expected, got nil)") end,
+                        GetModsToLoad = function() error("modindex.lua:253: bad argument #1 to pairs (table expected, got nil)") end,
+                        GetModInfo = function() return {} end,
+                        GetModActualName = function() return nil end,
+                    })
+                    rawset(_G, "AddModRPCHandler", function(ns, name, fn)
+                        local m = rawget(_G, "MOD_RPC")
+                        m[ns] = m[ns] or {}
+                        m[ns][name] = { namespace = ns, id = name, fn = fn }
+                    end)
+                    rawset(_G, "SendModRPCToServer", function() end)
+                    rawset(_G, "AddUserCommand", function() end)
+                    rawset(_G, "COMMAND_PERMISSION", { USER = 0 })
+                    rawset(_G, "Class", function(base, ctor)
+                        if type(base) == "function" then ctor = base; base = nil end
+                        return { _ctor = ctor or function() end, _base = base }
+                    end)
+                    rawset(_G, "net_string", function() return { value = function() return "{}" end, set = function() end, set_local = function() end } end)
+                    rawset(_G, "json", { encode = function() return "{}" end, decode = function() return { autolist = {}, manuallist = {} } end })
+                    rawset(_G, "NUMBERFONT", "font")
+                    rawset(_G, "BODYTEXTFONT", "font")
+                    rawset(_G, "TALKINGFONT", "font")
+                    rawset(_G, "ANCHOR_MIDDLE", 0)
+                    rawset(_G, "BLENDMODE", { Premultiplied = 1, Additive = 2 })
+                    rawset(_G, "CONTROL_MAP", 1)
+                    rawset(_G, "CONTROL_CANCEL", 2)
+                    rawset(_G, "CONTROL_MAP_ZOOM_IN", 3)
+                    rawset(_G, "CONTROL_MAP_ZOOM_OUT", 4)
+                    rawset(_G, "ModManager", {
+                        mods = {},
+                        enabledmods = {},
+                        LoadMods = function() end,
+                        RegisterPrefabs = function() end,
+                        GetPostInitFns = function() return {} end,
+                        GetPostInitData = function() return {} end,
+                    })
+                    local stubs = {
+                        ["widgets/controls"] = { _ctor = function() end },
+                        ["widgets/hoverer"] = { _ctor = function() end },
+                        ["widgets/widget"] = { _ctor = function() end },
+                        ["widgets/image"] = { _ctor = function() end },
+                        ["widgets/imagebutton"] = { _ctor = function() end },
+                        ["widgets/uianim"] = { _ctor = function() end },
+                        ["widgets/text"] = { _ctor = function() end },
+                        ["widgets/badge"] = { _ctor = function() end },
+                        ["widgets/playerbadge"] = { _ctor = function() end },
+                        ["widgets/inventorybar"] = { _ctor = function() end, Refresh = function() end, Rebuild = function() end },
+                        ["widgets/targetindicator"] = {},
+                        ["widgets/mapwidget"] = { OnZoomIn = function() end, OnZoomOut = function() end },
+                        ["screens/mapscreen"] = { OnControl = function() end },
+                        ["prefabs/player_common"] = function(...) return { prefab = "wilson" } end,
+                        ["easing"] = {},
+                        ["cooking"] = { recipes = { cookpot = {} }, ingredients = {} },
+                    }
+                    rawset(_G, "require", function(name)
+                        if name == "widgets/inventorybar" and rawget(_G, "TheNet"):IsDedicated() then
+                            error("dedicated server must not require widgets/inventorybar")
+                        end
+                        if stubs[name] ~= nil then return stubs[name] end
+                        return {}
+                    end)
+                    rawset(_G, "said", nil)
+                ''')
+                lua.execute(f'''
+                    rawset(_G, "TheNet", {{
+                        IsDedicated = function() return {"true" if is_dedicated else "false"} end,
+                        GetIsServer = function() return {"true" if is_dedicated else "false"} end,
+                        GetIsClient = function() return {"false" if is_dedicated else "true"} end,
+                        GetDefaultPvpSetting = function() return false end,
+                        GetServerGameMode = function() return "survival" end,
+                    }})
+                    local __declared = {{ ThePlayer = true }}
+                    rawset(_G, "global", function(name) __declared[name] = true end)
+                    setmetatable(_G, {{
+                        __index = function(_, k)
+                            if __declared[k] then return nil end
+                            error("variable '" .. tostring(k) .. "' is not declared", 2)
+                        end,
+                        __newindex = function(t, k, v)
+                            if __declared[k] then rawset(t, k, v); return end
+                            error("assign to undeclared variable '" .. tostring(k) .. "'", 2)
+                        end,
+                    }})
+                ''')
+                lua.execute(script)
+                lua.execute('ModManager:LoadMods()')
+                # LoadMods 阶段不抢跑调用 TheSim:LoadPrefabs
+                self.assertEqual(lua.eval('rawget(_G, "registered_assets")'), 0)
+                self.assertEqual(lua.eval('#rawget(_G, "loaded_prefabs")'), 0)
+                lua.execute('ModManager:RegisterPrefabs()')
+                lua.execute('''
+                    local player = {
+                        IsValid = function() return true end,
+                        DoTaskInTime = function(self, d, fn) fn() end,
+                        AddComponent = function(self, c) require("components/" .. c) end,
+                        components = { talker = { Say = function(self, m) rawset(_G, "said", m) end } },
+                    }
+                    for _, cb in ipairs(ModManager:GetPostInitFns("PlayerPostInit")) do
+                        cb(player)
+                    end
+                    -- 模拟服务端/客户端生成 wormhole，验证 components/wormhole_marks 不依赖 KnownModIndex/GetModConfigData
+                    local wormhole = {
+                        components = {},
+                        AddComponent = function(self, c)
+                            local cls = require("components/" .. c)
+                            self.components[c] = cls
+                        end,
+                        ListenForEvent = function() end,
+                    }
+                    for _, cb in ipairs(ModManager:GetPostInitFns("PrefabPostInit", "wormhole")) do
+                        cb(wormhole)
+                    end
+                    rawset(_G, "wormhole_marks_loaded", wormhole.components.wormhole_marks ~= nil)
+                ''')
+                self.assertEqual(lua.eval('rawget(_G, "said")'), expected_summary)
+                self.assertTrue(lua.eval('rawget(_G, "wormhole_marks_loaded")'))
+                # 验证与原版 world.lua/minimap.lua 一致的双层 ipairs 结构：{ { "images/mark_1.xml", ... } }
+                lua.execute('''
+                    local atlas_total = 0
+                    for _, atlases in ipairs(ModManager:GetPostInitData("MinimapAtlases")) do
+                        assert(type(atlases) == "table", "MinimapAtlases entry must be table")
+                        for _, path in ipairs(atlases) do
+                            assert(type(path) == "string", "atlas path must be string")
+                            atlas_total = atlas_total + 1
+                        end
+                    end
+                    rawset(_G, "atlas_total", atlas_total)
+                ''')
+                self.assertEqual(lua.eval('rawget(_G, "atlas_total")'), 22)
+                if is_dedicated:
+                    self.assertEqual(lua.eval('rawget(_G, "registered_assets")'), 0)
+                    self.assertEqual(lua.eval('#rawget(_G, "loaded_prefabs")'), 0)
+                else:
+                    self.assertGreater(lua.eval('rawget(_G, "registered_assets")'), 20)
+                    self.assertEqual(lua.eval('#rawget(_G, "loaded_prefabs")'), 1)
+                self.assertEqual(lua.eval('EQUIPSLOTS.BEARD'), "beard")
+                self.assertEqual(lua.eval('EQUIPSLOTS.BACK'), "back")
+                self.assertEqual(lua.eval('EQUIPSLOTS.NECK'), "neck")
+                self.assertEqual(lua.eval('EQUIPSLOT_IDS.back'), 5)
+                self.assertEqual(lua.eval('EQUIPSLOT_IDS.neck'), 6)
+
+    def test_r16_45slots_and_quickwork_load_cleanly_on_server_and_client(self):
+        """验证 15_45InventorySlots（替代 10）与 16_QuickWork 在服务端和客户端均严格兼容。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("build_overlay.py")),
+                    "--mode",
+                    "workshop",
+                    "--workshop",
+                    "11,13,08,01,02,05,07,15,16",
+                    "--out",
+                    str(root / "out"),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            romfs = root / "out/atmosphere/contents/010090100E334000/romfs"
+            self.assertTrue((romfs / "images/inventory_bg.xml").is_file())
+            self.assertTrue((romfs / "images/back.xml").is_file())
+            self.assertTrue((romfs / "images/neck.xml").is_file())
+            script = (romfs / "scripts/globalvariableoverrides.lua").read_text(encoding="utf-8")
+            self.assertNotIn("_knownfoods_data", script)
+            self.assertIn('self._name = "craftpot_kf"', script)
+
+        for is_dedicated, expected_summary in (
+            (True, "R17 OK(6): Stack99,Tips,ShowMe,Wormhole,45Slots,QuickWork"),
+            (False, "R17 OK(9): Stack99,Minimap,Tips,ShowMe,Status,Wormhole,CraftPot,45Slots,QuickWork"),
+        ):
+            with self.subTest(is_dedicated=is_dedicated):
+                lua = LuaWithoutLegacyArg() if is_dedicated else LuaRuntime()
+                lua.execute('''
+                    rawset(_G, "unpack", rawget(_G, "unpack") or table.unpack)
+                    rawset(_G, "IsInFrontEnd", function() return false end)
+                    rawset(_G, "GetTime", function() return 10 end)
+                    rawset(_G, "AllPlayers", {})
+                    rawset(_G, "TheWorld", { ismastersim = true })
+                    rawset(_G, "TheInput", {})
+                    rawset(_G, "Profile", { GetIntegratedBackpack = function() return true end })
+                    rawset(_G, "kleifileexists", function() return false end)
+                    rawset(_G, "softresolvefilepath", function(p) return p end)
+                    rawset(_G, "GetGameModeProperty", function() return false end)
+                    rawset(_G, "Vector3", function(x, y, z) return { x = x, y = y, z = z } end)
+                    rawset(_G, "makereadonly", function() end)
+                    rawset(_G, "MAXITEMSLOTS", 15)
+                    rawset(_G, "SCALEMODE_PROPORTIONAL", 1)
+                    rawset(_G, "ANCHOR_BOTTOM", 2)
+                    rawset(_G, "ActionHandler", setmetatable({}, {
+                        __call = function(_, action, fn) return { action = action, deststate = fn } end,
+                    }))
+                    rawset(_G, "ACTIONS", {
+                        PICK = { id = "PICK" }, TAKEITEM = { id = "TAKEITEM" },
+                        HARVEST = { id = "HARVEST" }, PICKUP = { id = "PICKUP" },
+                        BUILD = { id = "BUILD" }, REPAIR = { id = "REPAIR" },
+                        COOK = { id = "COOK" }, SALT = { id = "SALT" },
+                        PLANTSOIL = { id = "PLANTSOIL" }, PET = { id = "PET" },
+                        CHOP = { id = "CHOP" }, MINE = { id = "MINE" },
+                    })
+                    rawset(_G, "FOODTYPE", { VEGGIE = "VEGGIE", MEAT = "MEAT" })
+                    rawset(_G, "loaded_prefabs", {})
+                    rawset(_G, "registered_assets", 0)
+                    rawset(_G, "TheSim", {
+                        GetGameID = function() return "DST" end,
+                        GetScreenSize = function() return 1280, 720 end,
+                        GetPersistentString = function() end,
+                        LoadPrefabs = function(self, names)
+                            for _, n in ipairs(names) do table.insert(rawget(_G, "loaded_prefabs"), n) end
+                        end,
+                    })
+                    rawset(_G, "Asset", function(t, f, p) return { type = t, file = f, param = p } end)
+                    rawset(_G, "Prefab", function(name, fn, assets) return { name = name, assets = assets or {} } end)
+                    rawset(_G, "RegisterPrefabs", function(p)
+                        rawset(_G, "registered_assets", rawget(_G, "registered_assets") + #(p.assets or {}))
+                    end)
+                    rawset(_G, "resolvefilepath", function(p) return p end)
+                    rawset(_G, "STRINGS", { NAMES = {}, ACTIONS = {}, UI = { MAINSCREEN = { CREATE = "创建游戏" }, HUD = { INSPECT_SELF = "检查" } } })
+                    rawset(_G, "TUNING", {
+                        STACK_SIZE_LARGEITEM = 10, STACK_SIZE_MEDITEM = 20,
+                        STACK_SIZE_SMALLITEM = 40, STACK_SIZE_TINYITEM = 60, STACK_SIZE_PELLET = 120,
+                        TOTAL_DAY_TIME = 480,
+                        EVERGREEN_CHOPS_NORMAL = 10,
+                        ROCKS_MINE = 6,
+                    })
+                    rawset(_G, "EQUIPSLOTS", { HANDS = "hands", HEAD = "head", BODY = "body", BEARD = "beard" })
+                    rawset(_G, "EQUIPSLOT_IDS", { hands = 1, head = 2, body = 3, beard = 4 })
+                    rawset(_G, "MOD_RPC", {})
+                    rawset(_G, "KnownModIndex", {
+                        savedata = {},
+                        IsModForceEnabled = function() return false end,
+                        IsModEnabled = function() error("modindex.lua:253: bad argument #1 to pairs (table expected, got nil)") end,
+                        GetModsToLoad = function() error("modindex.lua:253: bad argument #1 to pairs (table expected, got nil)") end,
+                        GetModInfo = function() return {} end,
+                        GetModActualName = function() return nil end,
+                    })
+                    rawset(_G, "AddModRPCHandler", function(ns, name, fn)
+                        local m = rawget(_G, "MOD_RPC")
+                        m[ns] = m[ns] or {}
+                        m[ns][name] = { namespace = ns, id = name, fn = fn }
+                    end)
+                    rawset(_G, "SendModRPCToServer", function() end)
+                    rawset(_G, "AddUserCommand", function() end)
+                    rawset(_G, "COMMAND_PERMISSION", { USER = 0 })
+                    rawset(_G, "Class", function(base, ctor)
+                        if type(base) == "function" then ctor = base; base = nil end
+                        return { _ctor = ctor or function() end, _base = base }
+                    end)
+                    rawset(_G, "net_string", function() return { value = function() return "{}" end, set = function() end, set_local = function() end } end)
+                    rawset(_G, "net_entity", function(guid, name, evt) return { guid = guid, name = name, evt = evt } end)
+                    rawset(_G, "json", { encode = function() return "{}" end, decode = function() return { autolist = {}, manuallist = {} } end })
+                    rawset(_G, "NUMBERFONT", "font")
+                    rawset(_G, "BODYTEXTFONT", "font")
+                    rawset(_G, "TALKINGFONT", "font")
+                    rawset(_G, "ANCHOR_MIDDLE", 0)
+                    rawset(_G, "BLENDMODE", { Premultiplied = 1, Additive = 2 })
+                    rawset(_G, "CONTROL_MAP", 1)
+                    rawset(_G, "CONTROL_CANCEL", 2)
+                    rawset(_G, "CONTROL_MAP_ZOOM_IN", 3)
+                    rawset(_G, "CONTROL_MAP_ZOOM_OUT", 4)
+                    rawset(_G, "ModManager", {
+                        mods = {},
+                        enabledmods = {},
+                        LoadMods = function() end,
+                        RegisterPrefabs = function() end,
+                        GetPostInitFns = function() return {} end,
+                        GetPostInitData = function() return {} end,
+                    })
+                    local inv_comp = { maxslots = 15, _ctor = function() end }
+                    local inv_rep = { GetNumSlots = function() return 15 end }
+                    rawset(_G, "_test_inv_comp", inv_comp)
+                    local stubs = {
+                        ["components/inventory"] = inv_comp,
+                        ["components/inventory_replica"] = inv_rep,
+                        ["util/sourcemodifierlist"] = function() return {} end,
+                        ["widgets/controls"] = { _ctor = function() end },
+                        ["widgets/hoverer"] = { _ctor = function() end },
+                        ["widgets/widget"] = { _ctor = function() end },
+                        ["widgets/image"] = { _ctor = function() end },
+                        ["widgets/imagebutton"] = { _ctor = function() end },
+                        ["widgets/uianim"] = { _ctor = function() end },
+                        ["widgets/text"] = { _ctor = function() end },
+                        ["widgets/badge"] = { _ctor = function() end },
+                        ["widgets/playerbadge"] = { _ctor = function() end },
+                        ["widgets/inventorybar"] = { _ctor = function() end, Refresh = function() end, Rebuild = function() end },
+                        ["widgets/invslot"] = { _ctor = function() end },
+                        ["widgets/equipslot"] = { _ctor = function() end },
+                        ["widgets/itemtile"] = { _ctor = function() end },
+                        ["widgets/hudcompass"] = { _ctor = function() end },
+                        ["widgets/threeslice"] = { _ctor = function() end },
+                        ["widgets/templates"] = {},
+                        ["widgets/targetindicator"] = {},
+                        ["widgets/mapwidget"] = { OnZoomIn = function() end, OnZoomOut = function() end },
+                        ["screens/mapscreen"] = { OnControl = function() end },
+                        ["prefabs/player_common"] = function(...) return { prefab = "wilson" } end,
+                        ["easing"] = {},
+                        ["cooking"] = { recipes = { cookpot = {} }, ingredients = {} },
+                    }
+                    rawset(_G, "require", function(name)
+                        if name == "widgets/wx78moisturemeter" or name == "widgets/beefalowidget" then
+                            error("2002-6065: must not require nonexistent Switch module " .. tostring(name))
+                        end
+                        if type(name) == "string" and name:sub(1, 8) == "widgets/" and rawget(_G, "TheNet"):IsDedicated() then
+                            error("dedicated server must not require " .. name)
+                        end
+                        if stubs[name] ~= nil then return stubs[name] end
+                        return {}
+                    end)
+                    rawset(_G, "said", nil)
+                ''')
+                lua.execute(f'''
+                    rawset(_G, "TheNet", {{
+                        IsDedicated = function() return {"true" if is_dedicated else "false"} end,
+                        GetIsServer = function() return {"true" if is_dedicated else "false"} end,
+                        GetIsClient = function() return {"false" if is_dedicated else "true"} end,
+                        GetDefaultPvpSetting = function() return false end,
+                        GetServerGameMode = function() return "survival" end,
+                    }})
+                    local __declared = {{ ThePlayer = true }}
+                    rawset(_G, "global", function(name) __declared[name] = true end)
+                    setmetatable(_G, {{
+                        __index = function(_, k)
+                            if __declared[k] then return nil end
+                            error("variable '" .. tostring(k) .. "' is not declared", 2)
+                        end,
+                        __newindex = function(t, k, v)
+                            if __declared[k] then rawset(t, k, v); return end
+                            error("assign to undeclared variable '" .. tostring(k) .. "'", 2)
+                        end,
+                    }})
+                ''')
+                lua.execute(script)
+                lua.execute('ModManager:LoadMods(); ModManager:RegisterPrefabs()')
+                lua.execute('''
+                    local player = {
+                        IsValid = function() return true end,
+                        DoTaskInTime = function(self, d, fn) fn() end,
+                        AddComponent = function(self, c) require("components/" .. c) end,
+                        components = { talker = { Say = function(self, m) rawset(_G, "said", m) end } },
+                    }
+                    for _, cb in ipairs(ModManager:GetPostInitFns("PlayerPostInit")) do
+                        cb(player)
+                    end
+                    -- 触发 wilson stategraph postinit，验证 QuickWork 的 AddStategraphActionHandler 已生效
+                    local sg = { actionhandlers = {}, states = {} }
+                    for _, cb in ipairs(ModManager:GetPostInitFns("StategraphPostInit", "wilson")) do
+                        cb(sg)
+                    end
+                    rawset(_G, "pick_handler_set", sg.actionhandlers[ACTIONS.PICK] ~= nil)
+                    rawset(_G, "harvest_handler_set", sg.actionhandlers[ACTIONS.HARVEST] ~= nil)
+                ''')
+                self.assertEqual(lua.eval('rawget(_G, "said")'), expected_summary)
+                self.assertEqual(lua.eval('rawget(_G, "_test_inv_comp").maxslots'), 45)
+                self.assertEqual(lua.eval('TUNING.EVERGREEN_CHOPS_NORMAL'), 3)
+                self.assertEqual(lua.eval('TUNING.ROCKS_MINE'), 2)
+                self.assertTrue(lua.eval('rawget(_G, "pick_handler_set")'))
+                self.assertTrue(lua.eval('rawget(_G, "harvest_handler_set")'))
+                self.assertEqual(lua.eval('EQUIPSLOTS.BEARD'), "beard")
+                self.assertEqual(lua.eval('EQUIPSLOT_IDS.back'), 5)
+                self.assertEqual(lua.eval('EQUIPSLOT_IDS.neck'), 6)
+
+    def test_r17_lite_status_and_lite_hp_work_on_server_and_client(self):
+        """验证纯 Lua 17_SwitchLiteStatus 和 18_SwitchLiteHP 在严格模式与真实 Lua 5.1 下完整工作。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("build_overlay.py")),
+                    "--mode",
+                    "workshop",
+                    "--workshop",
+                    "11,13,08,01,05,07,15,16,17,18",
+                    "--out",
+                    str(root / "out"),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            script = (
+                root / "out/atmosphere/contents/010090100E334000/romfs/scripts/globalvariableoverrides.lua"
+            ).read_text(encoding="utf-8")
+
+        lua = LuaRuntime()
+        lua.execute('''
+            rawset(_G, "unpack", rawget(_G, "unpack") or table.unpack)
+            rawset(_G, "IsInFrontEnd", function() return false end)
+            rawset(_G, "GetTime", function() return 10 end)
+            rawset(_G, "AllPlayers", {})
+            rawset(_G, "TheWorld", { ismastersim = true, state = { season = "autumn", remainingdaysinseason = 18.2 } })
+            rawset(_G, "TheInput", {})
+            rawset(_G, "Profile", { GetIntegratedBackpack = function() return true end })
+            rawset(_G, "kleifileexists", function() return false end)
+            rawset(_G, "softresolvefilepath", function(p) return p end)
+            rawset(_G, "GetGameModeProperty", function() return false end)
+            rawset(_G, "Vector3", function(x, y, z) return { x = x, y = y, z = z } end)
+            rawset(_G, "makereadonly", function() end)
+            rawset(_G, "MAXITEMSLOTS", 15)
+            rawset(_G, "SCALEMODE_PROPORTIONAL", 1)
+            rawset(_G, "ANCHOR_BOTTOM", 2)
+            rawset(_G, "ActionHandler", setmetatable({}, { __call = function(_, a, f) return { action = a, deststate = f } end }))
+            rawset(_G, "ACTIONS", { PICK = { id = "PICK" }, CHOP = { id = "CHOP" }, MINE = { id = "MINE" } })
+            rawset(_G, "FOODTYPE", { MEAT = "MEAT" })
+            rawset(_G, "TheSim", { GetGameID = function() return "DST" end, GetScreenSize = function() return 1280, 720 end, GetPersistentString = function() end, LoadPrefabs = function() end })
+            rawset(_G, "Asset", function(t, f, p) return { type = t, file = f, param = p } end)
+            rawset(_G, "Prefab", function(n, fn, a) return { name = n, assets = a or {} } end)
+            rawset(_G, "RegisterPrefabs", function() end)
+            rawset(_G, "resolvefilepath", function(p) return p end)
+            rawset(_G, "STRINGS", { NAMES = {}, ACTIONS = {}, UI = { MAINSCREEN = { CREATE = "创建游戏" }, HUD = { INSPECT_SELF = "检查" } } })
+            rawset(_G, "TUNING", { STACK_SIZE_LARGEITEM=10, STACK_SIZE_MEDITEM=20, STACK_SIZE_SMALLITEM=40, STACK_SIZE_TINYITEM=60, STACK_SIZE_PELLET=120, TOTAL_DAY_TIME=480, EVERGREEN_CHOPS_NORMAL=10, ROCKS_MINE=6 })
+            rawset(_G, "EQUIPSLOTS", { HANDS="hands", HEAD="head", BODY="body", BEARD="beard" })
+            rawset(_G, "EQUIPSLOT_IDS", { hands=1, head=2, body=3, beard=4 })
+            rawset(_G, "MOD_RPC", {})
+            rawset(_G, "CLIENT_MOD_RPC", {})
+            rawset(_G, "KnownModIndex", { savedata={}, IsModForceEnabled=function() return false end, GetModActualName=function() return nil end })
+            rawset(_G, "AddModRPCHandler", function(ns, name, fn)
+                local m = rawget(_G, "MOD_RPC"); m[ns] = m[ns] or {}; m[ns][name] = { fn = fn }
+            end)
+            rawset(_G, "AddClientModRPCHandler", function(ns, name, fn)
+                local m = rawget(_G, "CLIENT_MOD_RPC"); m[ns] = m[ns] or {}; m[ns][name] = { fn = fn }
+            end)
+            rawset(_G, "SendModRPCToServer", function() end)
+            rawset(_G, "SendModRPCToClient", function(rpc, _target, ...)
+                if rpc and rpc.fn then rpc.fn(...) end
+            end)
+            rawset(_G, "AddUserCommand", function() end)
+            rawset(_G, "COMMAND_PERMISSION", { USER = 0 })
+            rawset(_G, "Class", function(b, c) if type(b)=="function" then c=b; b=nil end return {_ctor=c or function() end} end)
+            rawset(_G, "net_string", function() return { value=function() return "{}" end, set=function() end, set_local=function() end } end)
+            rawset(_G, "net_entity", function(g, n, e) return { guid=g, name=n, evt=e } end)
+            rawset(_G, "json", { encode=function() return "{}" end, decode=function() return {autolist={},manuallist={}} end })
+            rawset(_G, "NUMBERFONT", "nf"); rawset(_G, "BODYTEXTFONT", "bf"); rawset(_G, "TALKINGFONT", "tf")
+            rawset(_G, "ANCHOR_MIDDLE", 0); rawset(_G, "BLENDMODE", { Premultiplied=1, Additive=2 })
+            rawset(_G, "CONTROL_MAP", 1); rawset(_G, "CONTROL_CANCEL", 2); rawset(_G, "CONTROL_MAP_ZOOM_IN", 3); rawset(_G, "CONTROL_MAP_ZOOM_OUT", 4)
+            rawset(_G, "ModManager", { mods={}, enabledmods={}, LoadMods=function() end, RegisterPrefabs=function() end, GetPostInitFns=function() return {} end, GetPostInitData=function() return {} end })
+            rawset(_G, "TheNet", { IsDedicated=function() return false end, GetIsServer=function() return true end, GetIsClient=function() return true end, GetDefaultPvpSetting=function() return false end, GetServerGameMode=function() return "survival" end })
+
+            local function make_text()
+                local obj = { str = "", set_pos = nil }
+                function obj:SetPosition(x, y, z) self.set_pos = {x, y, z} end
+                function obj:SetColour() end
+                function obj:SetString(s) self.str = s end
+                return obj
+            end
+            local TextCls = setmetatable({ _ctor = function() end }, { __call = function() return make_text() end })
+            local StatusCls = { _ctor = function(self)
+                self.owner = { IsValid = function() return true end, GetTemperature = function() return 36.4 end }
+                self.inst = { DoPeriodicTask = function() end }
+                function self:AddChild(c) return c end
+            end }
+            rawset(_G, "_test_status_cls", StatusCls)
+            local stubs = {
+                ["components/inventory"] = { maxslots = 15, _ctor = function() end },
+                ["components/inventory_replica"] = { GetNumSlots = function() return 15 end },
+                ["util/sourcemodifierlist"] = function() return {} end,
+                ["widgets/controls"] = { _ctor = function() end },
+                ["widgets/hoverer"] = { _ctor = function() end },
+                ["widgets/widget"] = { _ctor = function() end },
+                ["widgets/image"] = { _ctor = function() end },
+                ["widgets/imagebutton"] = { _ctor = function() end },
+                ["widgets/uianim"] = { _ctor = function() end },
+                ["widgets/text"] = TextCls,
+                ["widgets/badge"] = { _ctor = function() end },
+                ["widgets/statusdisplays"] = StatusCls,
+                ["widgets/inventorybar"] = { _ctor = function() end, Refresh = function() end, Rebuild = function() end },
+                ["widgets/invslot"] = { _ctor = function() end },
+                ["widgets/equipslot"] = { _ctor = function() end },
+                ["widgets/itemtile"] = { _ctor = function() end },
+                ["widgets/hudcompass"] = { _ctor = function() end },
+                ["widgets/threeslice"] = { _ctor = function() end },
+                ["widgets/templates"] = {},
+                ["widgets/targetindicator"] = {},
+                ["widgets/mapwidget"] = { OnZoomIn = function() end, OnZoomOut = function() end },
+                ["screens/mapscreen"] = { OnControl = function() end },
+                ["prefabs/player_common"] = function() return { prefab = "wilson" } end,
+                ["cooking"] = { recipes = { cookpot = {} }, ingredients = {} },
+            }
+            rawset(_G, "require", function(n) return stubs[n] or {} end)
+        ''')
+        lua.execute(script)
+        lua.execute('ModManager:LoadMods()')
+        lua.execute('''
+            -- 1. 触发 LiteStatus 的 StatusDisplays 构造
+            local st = {}
+            rawget(_G, "_test_status_cls")._ctor(st)
+            rawset(_G, "lite_temp", st._dst_temp_txt.str)
+            rawset(_G, "lite_season", st._dst_season_txt.str)
+
+            -- 2. 触发 LiteHP：服务端 healthdelta -> ClientModRPC -> 生物头顶 Label
+            local mob_lbl = { text = "", enabled = false }
+            function mob_lbl:SetFont() end
+            function mob_lbl:SetFontSize() end
+            function mob_lbl:SetWorldOffset() end
+            function mob_lbl:SetColour() end
+            function mob_lbl:SetText(t) self.text = t end
+            function mob_lbl:Enable(e) self.enabled = e end
+
+            local listeners = {}
+            local mob = {
+                Network = {},
+                IsValid = function() return true end,
+                HasTag = function() return false end,
+                ListenForEvent = function(self, ev, fn) listeners[ev] = fn end,
+                DoTaskInTime = function() return { Cancel = function() end } end,
+                components = { combat = {}, health = { currenthealth = 180, maxhealth = 300 } },
+                entity = { AddLabel = function() return mob_lbl end },
+            }
+            mob.entity.AddLabel = function() mob.Label = mob_lbl; return mob_lbl end
+            for _, cb in ipairs(ModManager:GetPostInitFns("ComponentPostInit", "health")) do
+                cb(mob.components.health, mob)
+            end
+            listeners["healthdelta"](mob)
+            rawset(_G, "mob_hp_text", mob_lbl.text)
+            rawset(_G, "mob_hp_enabled", mob_lbl.enabled)
+        ''')
+        self.assertEqual(lua.eval('rawget(_G, "lite_temp")'), "体温: 36°")
+        self.assertEqual(lua.eval('rawget(_G, "lite_season")'), "秋季 剩19天")
+        self.assertEqual(lua.eval('rawget(_G, "mob_hp_text")'), "[======----] 180/300")
+        self.assertTrue(lua.eval('rawget(_G, "mob_hp_enabled")'))
 
 
 if __name__ == "__main__":
